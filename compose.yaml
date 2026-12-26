@@ -1,0 +1,17 @@
+services:
+  web:
+    build: .
+    ports:
+      - "5003:5002"
+    environment:
+      - REDIS_HOST=redis
+    depends_on:
+      - redis
+
+  redis:
+    build: ./redis
+    volumes:
+      - redis-data:/data
+
+volumes:
+  redis-data:
