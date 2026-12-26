@@ -1,4 +1,5 @@
 import os
+import socket
 import redis
 from flask import Flask
 
@@ -13,7 +14,7 @@ def home():
 
 @app.route('/count')
 def count():
-    return f'Visit count: {cache.incr("visits")}'
+    return f'Visit count: {cache.incr("visits")} (served by {socket.gethostname()})'
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5002)
