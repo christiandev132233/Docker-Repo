@@ -1,26 +1,28 @@
-# Docker Challenge
-# CoderCo Containers Challenge: Flask + Redis with Docker Compose
+# CoderCo Containers Challenge: Flask + Redis + Nginx with Docker Compose
 
-A multi-container application made of a **Python Flask** web app and a **Redis** database, each in its own container and managed together with **Docker Compose**.
+A multi-container application made of a **Python Flask** web app and a **Redis** database, each in its own container, with an **Nginx load balancer** in front that spreads traffic across several Flask replicas. Everything is managed with **Docker Compose**.
 
 The Flask app has two routes:
 
 | Route | What it does |
 |---|---|
 | `/` | Shows a welcome message |
-| `/count` | Increments a visit counter stored in Redis and shows the new value |
+| `/count` | Increments a visit counter stored in Redis, shows the new value, and shows which container served the request |
 
 ---
 
 ## Architecture
 
 ```
-Browser ──► localhost:5003 ──► [ web container : Flask on 5002 ] ──► [ redis container : 6379 ]
-                                                                          │
-                                                                  redis-data volume
+                                      ┌─► web 1 ─┐
+Browser ──► localhost:5003 ──► nginx ─┼─► web 2 ─┼──► redis ──► redis-data volume
+                                      └─► web 3 ─┘
 ```
 
-- Both containers share a private Compose network, so Flask reaches Redis by its service name (`redis`).
+- **Nginx** is the only service published to the host (port 5003). It forwards each request to one of the Flask replicas in turn (round robin).
+- **Flask** runs as several identical containers (replicas). They hold no data, so replicas can be added or removed freely.
+- **Redis** stores the counter. Every replica talks to the same Redis, so the count stays correct no matter which replica answers.
+- All containers share a private Compose network and find each other by service name (`web`, `redis`).
 - Redis data is saved to a named volume, so the counter survives container restarts.
 - Flask reads the Redis host from an environment variable (`REDIS_HOST`) instead of hard-coding it.
 
@@ -32,7 +34,8 @@ Hello-flask/
 ├── Dockerfile          # Image for the Flask app
 ├── redis/
 │   └── Dockerfile      # Image for Redis (with persistence enabled)
-├── compose.yaml        # Defines and connects both services
+├── nginx.conf          # Load balancer configuration
+├── compose.yaml        # Defines and connects all services
 ├── requirements.txt    # Python dependencies (flask, redis)
 ├── .dockerignore       # Keeps venv out of the Docker build context
 └── .gitignore          # Keeps venv out of Git
@@ -46,6 +49,7 @@ Hello-flask/
 
 ```python
 import os
+import socket
 import redis
 from flask import Flask
 
@@ -60,13 +64,15 @@ def home():
 
 @app.route('/count')
 def count():
-    return f'Visit count: {cache.incr("visits")}'
+    return f'Visit count: {cache.incr("visits")} (served by {socket.gethostname()})'
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5002)
 ```
 
-`cache.incr("visits")` adds 1 to the `visits` key in Redis and returns the new value. `host='0.0.0.0'` is required so the app is reachable from outside the container.
+- `cache.incr("visits")` adds 1 to the `visits` key in Redis and returns the new value. Redis does this atomically, so concurrent replicas never lose or duplicate a count.
+- `socket.gethostname()` returns the container's ID. It is different for each replica, which makes the load balancing visible.
+- `host='0.0.0.0'` is required so the app is reachable from outside the container.
 
 **Dockerfile** (Flask app)
 
@@ -95,16 +101,30 @@ CMD ["redis-server", "--appendonly", "yes"]
 
 `--appendonly yes` makes Redis log every write to disk, so the counter is not lost if the container stops.
 
-**compose.yaml**
+**nginx.conf**
 
-![compose.yaml](screenshots/09-compose-yaml.png)
+```nginx
+events {}
+
+http {
+  server {
+    listen 80;
+
+    location / {
+      proxy_pass http://web:5002;
+    }
+  }
+}
+```
+
+`web` is the Compose service name. Docker's built-in DNS resolves it to the addresses of **all** the `web` replicas, and Nginx rotates through them, so the first request goes to replica 1, the second to replica 2, and so on.
+
+**compose.yaml**
 
 ```yaml
 services:
   web:
     build: .
-    ports:
-      - "5003:5002"
     environment:
       - REDIS_HOST=redis
     depends_on:
@@ -115,9 +135,25 @@ services:
     volumes:
       - redis-data:/data
 
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "5003:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - web
+
 volumes:
   redis-data:
 ```
+
+Design notes:
+
+- **`web` has no `ports:` line.** If several replicas each tried to publish the same host port, only the first would succeed and the rest would fail with "port is already allocated". Only Nginx publishes a host port, and the replicas are reached privately over the Compose network.
+- **`web` has no `container_name:`.** Replicas need unique names, which Compose generates (`web-1`, `web-2`, ...).
+- **`"5003:80"`** means host port 5003 forwards to port 80 inside the Nginx container.
+- **`:ro`** mounts `nginx.conf` read-only.
 
 ---
 
@@ -126,7 +162,13 @@ volumes:
 ```bash
 git clone <your-repo-url>
 cd Hello-flask
-docker compose up --build
+docker compose up --build --scale web=3
+```
+
+`--scale web=3` starts three Flask containers from the same image. Check them:
+
+```bash
+docker compose ps
 ```
 
 Then open:
@@ -134,13 +176,47 @@ Then open:
 - Welcome page: http://localhost:5003/
 - Visit counter: http://localhost:5003/count (refresh to watch it increase)
 
+### Prove the load balancing works
+
+```bash
+for i in 1 2 3 4 5 6; do curl -s localhost:5003/count; echo; done
+```
+
+The count goes up by exactly 1 each time, while the container ID after "served by" rotates between the three replicas. Output from my run:
+
+```
+Visit count: 26 (served by b22c4a1a017f)
+Visit count: 27 (served by 1cdeacc13797)
+Visit count: 28 (served by b4f73d77a581)
+Visit count: 29 (served by b22c4a1a017f)
+Visit count: 30 (served by 1cdeacc13797)
+Visit count: 31 (served by b4f73d77a581)
+```
+
+`docker compose ps` shows the three `web` containers behind Nginx, and the `curl` loop shows the requests rotating between them:
+
+![docker compose ps with three web replicas, and the curl loop rotating between them](screenshots/14-curl-loop.png)
+
+![Visit count page showing which replica served the request](screenshots/13-load-balancing.png)
+
+Each refresh goes to the next replica, so the container ID after "served by" changes while the count keeps rising. The count comes from Redis, which is shared by all replicas.
+
 Check the value stored in Redis:
 
 ```bash
 docker compose exec redis redis-cli get visits
 ```
 
-Stop everything:
+### Change the number of replicas
+
+```bash
+docker compose up -d --scale web=5
+docker compose restart nginx
+```
+
+Nginx looks up the `web` addresses when it starts, so restart it after changing the replica count.
+
+### Stop everything
 
 ```bash
 docker compose down        # keeps the Redis data volume
@@ -149,7 +225,7 @@ docker compose down -v     # also deletes the volume (counter resets)
 
 ### Results
 
-![Both containers starting with Docker Compose](screenshots/10-compose-up-logs.png)
+![Containers starting with Docker Compose](screenshots/10-compose-up-logs.png)
 
 ![Welcome page](screenshots/12-welcome-page.png)
 
@@ -157,13 +233,19 @@ docker compose down -v     # also deletes the volume (counter resets)
 
 ---
 
-## Bonus tasks
+## Challenge requirements
 
-| Bonus | Status |
+| Requirement | Status |
 |---|---|
-| Persistent storage for Redis (named volume `redis-data`) | Done |
-| Redis connection settings from environment variables (`REDIS_HOST`, `REDIS_PORT`) | Done |
-| Scale the Flask service behind a load balancer | Not done yet |
+| Flask app with `/` welcome route | Done |
+| `/count` route that increments a counter in Redis | Done |
+| Redis as a key-value store | Done |
+| Dockerfile for the Flask app | Done |
+| Dockerfile for Redis | Done (`redis/Dockerfile`) |
+| Docker Compose to manage the application | Done |
+| **Bonus:** persistent storage for Redis (named volume `redis-data`) | Done |
+| **Bonus:** Redis connection settings from environment variables (`REDIS_HOST`, `REDIS_PORT`) | Done |
+| **Bonus:** scale the Flask service behind a load balancer | Done (Nginx + `--scale web=3`) |
 
 ---
 
@@ -259,9 +341,9 @@ docker ps                      # find what owns 0.0.0.0:5002
 docker rm -f hello_world       # remove the old container
 ```
 
-In `compose.yaml` I used `"5003:5002"`, so the app is reached on port **5003** from my browser.
+In `compose.yaml` I used host port **5003**, so the app is reached on port 5003 from my browser.
 
-**Lesson:** `docker ps` shows which container owns which port. Only the host side of a port mapping has to be unique.
+**Lesson:** `docker ps` shows which container owns which port. Only the host side of a port mapping has to be unique. The same rule is why the scaled `web` replicas don't publish any host port.
 
 ---
 
@@ -299,6 +381,8 @@ docker compose up
 
 I checked the build output: it should say `FROM python:3.12-slim` for `web`. A build context of only a few bytes (`2B`) was a clue that Docker was building the tiny `redis` folder instead of my app.
 
+![compose.yaml with web building from the project folder and redis from ./redis](screenshots/09-compose-yaml.png)
+
 **Lesson:** read the container logs. `Serving Flask app` versus `Redis is starting` immediately showed which process was really running.
 
 ---
@@ -323,18 +407,20 @@ I checked the build output: it should say `FROM python:3.12-slim` for `web`. A b
 - **Wrong URL:** the app was published on host port **5003**, but I was visiting `localhost:5002`, which gave `ERR_CONNECTION_REFUSED`.
 - **An old container on 5002:** `localhost:5002` once showed "Welcome to My Flask App" from the old `hello_world` container, so `redis-cli get visits` returned `(nil)` because that old app doesn't use Redis.
 
-**Fix:** the number on the **right** of the port mapping must match the port in `app.py`, and the number on the **left** is the one to type in the browser:
+**Fix:** in a port mapping `"HOST:CONTAINER"`, the number on the **right** must match the port in `app.py`, and the number on the **left** is the one to type in the browser:
 
 ```yaml
 ports:
   - "5003:5002"    # browser:5003 → container:5002 (app.py uses port=5002)
 ```
 
+(In the final setup, the same idea applies to Nginx: `"5003:80"` publishes Nginx on 5003, and Nginx forwards to `web:5002`.)
+
 ---
 
 ### 10. Flask log says port 5002, but I visit 5003. Is that wrong?
 
-**Not an error, but it confused me.** The log line `Running on http://172.21.0.3:5002` is printed from **inside** the container, where Flask really does listen on 5002. Docker listens on 5003 on my computer and forwards to 5002. The `GET / ... 200` lines in the log show my browser requests arriving.
+**Not an error, but it confused me.** The log line `Running on http://172.21.0.3:5002` is printed from **inside** the container, where Flask really does listen on 5002. Docker listens on 5003 on my computer and forwards the traffic inward. The `GET / ... 200` lines in the log show my browser requests arriving.
 
 ---
 
@@ -373,6 +459,22 @@ git ls-files                   # should list only the project files
 
 ---
 
+### 13. Misspelled config file name (`ngnix.conf` instead of `nginx.conf`)
+
+**What happened:** while adding the load balancer, I saved the config as `ngnix.conf` (the "g" and "n" swapped).
+
+**Why:** `compose.yaml` mounts `./nginx.conf`. A file with a different name doesn't match, so Nginx can't load my configuration.
+
+**Fix:** rename the file to match exactly what Compose mounts:
+
+```bash
+mv ngnix.conf nginx.conf
+```
+
+**Lesson:** names in `compose.yaml`, Dockerfiles and config files must match the real file names exactly. Same lesson as `requirement.txt` in error 4.
+
+---
+
 ## Key takeaways
 
 | Topic | What I learned |
@@ -383,6 +485,10 @@ git ls-files                   # should list only the project files
 | Ports | `"HOST:CONTAINER"`: the right number must match the app, the left is what the browser uses |
 | Rebuilding | Code is baked into the image, so rebuild after changes (`--build`) |
 | Saving | Docker reads files from disk, so save before building |
-| Compose | Services reach each other by service name (`redis`); run Compose from the folder with `compose.yaml` |
+| Compose | Services reach each other by service name (`redis`, `web`); run Compose from the folder with `compose.yaml` |
 | Logs | `docker compose logs` and `docker ps` show what is really running |
 | Git | Add `.gitignore` before the first commit |
+| Stateless apps | Keeping the counter in Redis (not in Flask) is what makes it safe to run many Flask replicas |
+| Load balancing | Only the load balancer publishes a host port; replicas are reached by service name and Nginx round-robins between them |
+| Scaling | `--scale web=N` adds replicas; restart Nginx after changing N |
+| Exact names | A one-letter typo in a file name breaks builds and mounts |
